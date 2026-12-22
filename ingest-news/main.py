@@ -1,258 +1,220 @@
 #!/usr/bin/env python3
-"""
-Ingest news articles from external sources, run sentiment analysis and persist results.
+"""Fetch business news, score it, and store one sentiment row per company mentioned.
 
-This script is designed to run as a long‑lived service inside a container.  It periodically
-fetches the latest news from NewsAPI (if an API key is provided) or, when running in offline
-mode, generates synthetic articles for demonstration.  Each article is tokenised and passed
-through the ProsusAI/finbert model to obtain probabilities for positive, neutral and negative
-sentiment.  The net sentiment score (P(pos) - P(neg)) is recorded per company in the
-`news_sentiment` table.
+- no NEWS_API_KEY: simulated headlines with scores to match (source = 'simulated')
+- NEWS_API_KEY set: NewsAPI headlines scored by FinBERT (source = 'newsapi')
 
-The raw article data is stored in `news_raw` for future reference.  When a ticker is encountered
-for the first time it is inserted into the `company` table.
+FinBERT needs torch, which is large, so it is only installed when the image is built
+with WITH_FINBERT=true.
 """
 
-import os
-import time
-import logging
 import datetime as dt
+import logging
+import os
 import random
 import re
-from typing import List, Dict, Any, Tuple
+import time
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import psycopg2
 import psycopg2.extras
-
-# We import transformers lazily because downloading models can be expensive.  If a NEWS_API_KEY
-# isn't provided we skip the real model and generate dummy sentiment instead.
-try:
-    from transformers import AutoTokenizer, AutoModelForSequenceClassification
-    import torch
-    import torch.nn.functional as F
-except Exception:
-    AutoTokenizer = None  # type: ignore
-    AutoModelForSequenceClassification = None  # type: ignore
-    torch = None  # type: ignore
-
+import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ingest-news")
 
-
-DATABASE_URL = os.getenv("DATABASE_URL") or "postgresql://postgres:postgres@database:5432/market"
-NEWS_API_KEY = os.getenv("NEWS_API_KEY")
-GDELT_BASE_URL = os.getenv("GDELT_BASE_URL")
-POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL_SECONDS", "300"))
-USE_DUMMY_NEWS = os.getenv("USE_DUMMY_NEWS", "false").lower() in ("1", "true", "yes")
-
-
-def connect_db():
-    return psycopg2.connect(DATABASE_URL)
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/market")
+NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
+POLLING_INTERVAL = int(os.getenv("NEWS_POLLING_INTERVAL_SECONDS", "300"))
+BACKFILL_HOURS = int(os.getenv("SIMULATED_BACKFILL_HOURS", "48"))
+MODEL_NAME = "ProsusAI/finbert"
 
 
-def _parse_iso8601(value: str) -> dt.datetime:
-    """Parse an ISO8601 timestamp string, supporting a trailing 'Z'."""
-    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+class Sentiment(NamedTuple):
+    pos: float
+    neu: float
+    neg: float
+
+    @property
+    def score(self) -> float:
+        return self.pos - self.neg
 
 
-class CompanyCache:
-    """A simple in‑memory cache for ticker → company_id lookups."""
+class Article(NamedTuple):
+    time: dt.datetime
+    source: str
+    url: str
+    title: str
+    description: str
+    tickers: List[str]
+    sentiment: Sentiment
 
+
+def parse_iso8601(value: str) -> dt.datetime:
+    """Parse a timestamp into an aware datetime. No offset means UTC."""
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def match_tickers(text: str, companies: Dict[str, Optional[str]]) -> List[str]:
+    """Tracked tickers this text mentions, by symbol (AAPL, $AAPL) or company name.
+
+    Only tracked companies can match. Treating any capitalised word as a ticker, as an
+    earlier version did, turns CEO, US and AI into companies.
+    """
+    found = []
+    for ticker, name in companies.items():
+        by_symbol = re.search(rf"(?<![A-Za-z0-9]){re.escape(ticker)}(?![A-Za-z0-9])", text)
+        by_name = name and re.search(rf"\b{re.escape(name)}\b", text)
+        if by_symbol or by_name:
+            found.append(ticker)
+    return found
+
+
+class FinBert:
     def __init__(self):
-        self._cache: Dict[str, int] = {}
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-    def get_company_id(self, conn: psycopg2.extensions.connection, ticker: str) -> int:
-        ticker = ticker.upper()
-        if ticker in self._cache:
-            return self._cache[ticker]
-        cur = conn.cursor()
-        # Try to insert the company; if it already exists, this no‑ops.
-        cur.execute(
-            "INSERT INTO company (ticker) VALUES (%s) ON CONFLICT (ticker) DO NOTHING RETURNING id",
-            (ticker,),
-        )
-        inserted = cur.fetchone()
-        if inserted:
-            company_id = inserted[0]
-        else:
-            # Fetch existing id
-            cur.execute("SELECT id FROM company WHERE ticker = %s", (ticker,))
-            row = cur.fetchone()
-            if not row:
-                raise RuntimeError(f"Failed to find or insert company for ticker {ticker}")
-            company_id = row[0]
-        conn.commit()
-        self._cache[ticker] = company_id
-        return company_id
+        logger.info("loading %s", MODEL_NAME)
+        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        self.model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME)
+        self.model.eval()
+
+    def score(self, text: str) -> Sentiment:
+        import torch
+
+        inputs = self.tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
+        with torch.no_grad():
+            probs = torch.softmax(self.model(**inputs).logits, dim=1).squeeze(0).tolist()
+        return label_probs(probs, self.model.config.id2label)
 
 
-def extract_tickers(text: str) -> List[str]:
-    """
-    Extract potential tickers from a piece of text.  This heuristic looks for terms like $AAPL
-    or sequences of 2–5 uppercase letters (common stock symbols) surrounded by word boundaries.
-    """
-    tickers = set()
-    # Dollar sign prefixed tickers
-    for match in re.finditer(r"\$(?P<tkr>[A-Z]{1,5})\b", text):
-        tickers.add(match.group("tkr"))
-    # Capitalised words
-    for match in re.finditer(r"\b([A-Z]{2,5})\b", text):
-        tickers.add(match.group(1))
-    return list(tickers)
+def label_probs(probs: List[float], id2label: Dict[int, str]) -> Sentiment:
+    """Read the class order from the model. FinBERT's is positive, negative, neutral."""
+    by_label = {id2label[i].lower(): p for i, p in enumerate(probs)}
+    return Sentiment(by_label["positive"], by_label["neutral"], by_label["negative"])
 
 
-def fetch_dummy_articles() -> List[Dict[str, Any]]:
-    """Generate synthetic news articles with random sentiment for demonstration purposes."""
-    now = dt.datetime.utcnow()
-    tickers = ["AAPL", "GOOG", "MSFT", "AMZN", "TSLA", "NFLX"]
+# (headline, positive, neutral, negative). The score matches the wording, so the demo
+# never shows a red mark beside good news.
+TEMPLATES = [
+    ("{name} raises full-year guidance after a strong quarter", 0.91, 0.07, 0.02),
+    ("Analysts lift price targets for {name}", 0.78, 0.18, 0.04),
+    ("{name} wins a multi-year supply contract", 0.66, 0.31, 0.03),
+    ("{name} to present at an industry conference next week", 0.06, 0.91, 0.03),
+    ("{name} names a new head of operations", 0.09, 0.86, 0.05),
+    ("{name} delays a product launch", 0.03, 0.29, 0.68),
+    ("Regulators open an inquiry into {name}", 0.02, 0.17, 0.81),
+    ("{name} shares slip as costs rise faster than sales", 0.02, 0.08, 0.90),
+]
+
+
+def simulate_article(when: dt.datetime, ticker: str, name: Optional[str], rng=random) -> Article:
+    title, pos, neu, neg = rng.choice(TEMPLATES)
+    url = f"https://example.com/simulated/{ticker}/{int(when.timestamp())}"
+    return Article(when, "simulated", url, title.format(name=name or ticker),
+                   "Simulated headline for the demo.", [ticker], Sentiment(pos, neu, neg))
+
+
+def simulate_history(companies, now: dt.datetime, hours: int, rng=random) -> List[Article]:
+    """About one headline per company every three hours."""
+    return [
+        simulate_article(now - dt.timedelta(seconds=rng.uniform(0, hours * 3600)), t, name, rng)
+        for t, name in companies.items()
+        for _ in range(hours // 3)
+    ]
+
+
+def parse_newsapi(payload: Dict[str, Any], companies, scorer) -> List[Article]:
     articles = []
-    for _ in range(5):
-        tkr = random.choice(tickers)
-        sentiment_score = random.uniform(-1, 1)
-        title = f"{tkr} quarterly results beat expectations"
-        description = f"{tkr} reported strong earnings growth in the last quarter."
-        articles.append(
-            {
-                "time": now,
-                "source": "dummy",
-                "url": f"https://example.com/{tkr}/{int(now.timestamp())}",
-                "title": title,
-                "description": description,
-                "tickers": [tkr],
-                "sentiment_score": sentiment_score,
-                "pos": max(0.0, sentiment_score),
-                "neg": max(0.0, -sentiment_score),
-                "neu": 1.0 - abs(sentiment_score),
-            }
-        )
+    for item in payload.get("articles", []):
+        title, desc, url = item.get("title") or "", item.get("description") or "", item.get("url")
+        text = f"{title}\n{desc}"
+        tickers = match_tickers(text, companies)
+        if not tickers or not url:
+            continue
+        try:
+            when = parse_iso8601(item.get("publishedAt") or "")
+        except ValueError:
+            # The publish time is part of the row's identity. A made-up one would let the
+            # same story in again on every poll.
+            logger.warning("skipping article with bad publishedAt: %r", item.get("publishedAt"))
+            continue
+        articles.append(Article(when, "newsapi", url, title, desc, tickers, scorer.score(text)))
     return articles
 
 
-def init_finbert_model() -> Tuple[Any, Any]:
-    """Load the FinBERT model and tokenizer.  Returns (tokenizer, model)."""
-    if AutoTokenizer is None or AutoModelForSequenceClassification is None:
-        raise RuntimeError("transformers library is not available in this environment")
-    logger.info("Loading FinBERT model… this may take a while on first run")
-    tokenizer = AutoTokenizer.from_pretrained("ProsusAI/finbert")
-    model = AutoModelForSequenceClassification.from_pretrained("ProsusAI/finbert")
-    model.eval()
-    return tokenizer, model
-
-
-def infer_sentiment(model, tokenizer, text: str) -> Tuple[float, float, float, float]:
-    """Compute positive, neutral and negative probabilities and the net sentiment score for a given text."""
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-    with torch.no_grad():
-        logits = model(**inputs).logits
-        probs = F.softmax(logits, dim=1).squeeze().tolist()
-    pos, neu, neg = probs[0], probs[1], probs[2]
-    s_score = pos - neg
-    return s_score, pos, neu, neg
-
-
-def save_articles(conn, cache: CompanyCache, articles: List[Dict[str, Any]]):
-    """Persist raw articles and sentiment scores into the database."""
-    cur = conn.cursor()
-    raw_rows = []
-    sentiment_rows = []
-    for art in articles:
-        # Insert raw article
-        raw_rows.append((art["time"], art["source"], art["url"], art["title"], art["description"], art["tickers"]))
-        # Insert sentiment for each ticker
-        for tkr in art["tickers"]:
-            company_id = cache.get_company_id(conn, tkr)
-            sentiment_rows.append((art["time"], company_id, art["source"], art["sentiment_score"], art["pos"], art["neu"], art["neg"], art["url"]))
-
-    # Insert raw articles; ignore duplicates based on url
-    psycopg2.extras.execute_batch(
-        cur,
-        "INSERT INTO news_raw (time, source, url, title, description, tickers) VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (url) DO NOTHING",
-        raw_rows,
-        page_size=100,
-    )
-    # Insert sentiment; ignore duplicates based on (time, company_id, url)
-    psycopg2.extras.execute_batch(
-        cur,
-        "INSERT INTO news_sentiment (time, company_id, source, s_score, s_pos, s_neu, s_neg, url) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (time, company_id, url) DO NOTHING",
-        sentiment_rows,
-        page_size=100,
-    )
-    conn.commit()
-    logger.info(f"Inserted {len(raw_rows)} articles and {len(sentiment_rows)} sentiment rows")
-
-
-def fetch_and_process_news(conn, model=None, tokenizer=None) -> List[Dict[str, Any]]:
-    """Fetch new articles and run sentiment analysis (or generate dummy data)."""
-    if USE_DUMMY_NEWS or not NEWS_API_KEY:
-        articles = fetch_dummy_articles()
-        return articles
-    # Real NewsAPI fetch
-    import requests
-    url = "https://newsapi.org/v2/top-headlines"
-    params = {
-        "category": "business",
-        "language": "en",
-        "pageSize": 100,
-        "apiKey": NEWS_API_KEY,
-    }
+def fetch_newsapi() -> Dict[str, Any]:
     try:
-        resp = requests.get(url, params=params, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as e:
-        logger.error(f"Failed to fetch news: {e}")
-        return []
-    items = []
-    for article in data.get("articles", []):
-        title = article.get("title") or ""
-        desc = article.get("description") or ""
-        text = f"{title}\n{desc}"
-        tickers = extract_tickers(text)
-        if not tickers:
-            continue
-        published_at = article.get("publishedAt")
-        try:
-            timestamp = _parse_iso8601(published_at) if published_at else dt.datetime.utcnow()
-        except Exception:
-            logger.warning(f"Unable to parse publishedAt value: {published_at!r}")
-            timestamp = dt.datetime.utcnow()
-        s_score, pos, neu, neg = infer_sentiment(model, tokenizer, text)
-        items.append(
-            {
-                "time": timestamp,
-                "source": "newsapi",
-                "url": article.get("url", ""),
-                "title": title,
-                "description": desc,
-                "tickers": tickers,
-                "sentiment_score": s_score,
-                "pos": pos,
-                "neg": neg,
-                "neu": neu,
-            }
+        resp = requests.get(
+            "https://newsapi.org/v2/top-headlines",
+            params={"category": "business", "language": "en", "pageSize": 100},
+            headers={"X-Api-Key": NEWS_API_KEY},
+            timeout=15,
         )
-    return items
+        resp.raise_for_status()
+        return resp.json()
+    except (requests.RequestException, ValueError) as e:
+        logger.error("news fetch failed: %s", e)
+        return {}
+
+
+def get_companies(conn) -> Dict[str, Optional[str]]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT ticker, name FROM company ORDER BY ticker")
+        return dict(cur.fetchall())
+
+
+def has_simulated_news(conn) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM news_raw WHERE source = 'simulated')")
+        return cur.fetchone()[0]
+
+
+def save_articles(conn, articles: List[Article]) -> None:
+    """Store articles and scores in one transaction; repeats are ignored."""
+    with conn.cursor() as cur:
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO news_raw (time, source, url, title, description, tickers)"
+            " VALUES %s ON CONFLICT DO NOTHING",
+            [(a.time, a.source, a.url, a.title, a.description, a.tickers) for a in articles],
+        )
+        cur.execute("SELECT ticker, id FROM company")
+        ids = dict(cur.fetchall())
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO news_sentiment (time, company_id, source, s_score, s_pos, s_neu, s_neg, url)"
+            " VALUES %s ON CONFLICT DO NOTHING",
+            [
+                (a.time, ids[t], a.source, a.sentiment.score, *a.sentiment, a.url)
+                for a in articles
+                for t in a.tickers
+            ],
+        )
+    conn.commit()
+    logger.info("processed %d articles", len(articles))
 
 
 def main():
-    logger.info("Starting news ingestion service")
-    conn = connect_db()
-    cache = CompanyCache()
-    tokenizer = None
-    model = None
-    if not USE_DUMMY_NEWS and NEWS_API_KEY:
-        tokenizer, model = init_finbert_model()
+    live = bool(NEWS_API_KEY)
+    logger.info("starting, news is %s", "live from NewsAPI" if live else "SIMULATED")
+    scorer = FinBert() if live else None
+    conn = psycopg2.connect(DATABASE_URL)
     try:
         while True:
-            articles = fetch_and_process_news(conn, model, tokenizer)
-            if articles:
-                save_articles(conn, cache, articles)
+            companies = get_companies(conn)
+            now = dt.datetime.now(dt.timezone.utc)
+            if live:
+                articles = parse_newsapi(fetch_newsapi(), companies, scorer)
+            elif not has_simulated_news(conn):
+                articles = simulate_history(companies, now, BACKFILL_HOURS)
             else:
-                logger.info("No new articles fetched")
+                articles = [simulate_article(now, *random.choice(list(companies.items())))]
+            if articles:
+                save_articles(conn, articles)
+            conn.rollback()  # do not sit idle inside a transaction between polls
             time.sleep(POLLING_INTERVAL)
-    except KeyboardInterrupt:
-        logger.info("News ingestion service terminated by user")
     finally:
         conn.close()
 

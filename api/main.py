@@ -1,171 +1,166 @@
 #!/usr/bin/env python3
-"""
-FastAPI backend for the Market Intelligence & Sentiment Analysis Dashboard.
+"""marketwatch API: price and news-sentiment history per company, plus a live stream."""
 
-This application exposes REST endpoints for listing companies and retrieving aggregated price and
-sentiment history, as well as a simple Server‑Sent Events (SSE) endpoint for live updates.
-
-All database interactions are performed asynchronously using asyncpg.  The database URL is
-configured via the DATABASE_URL environment variable.
-"""
-
-import os
 import asyncio
-import json
 import datetime as dt
-from typing import List, Dict, Any, Optional
+import json
+import os
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
 import asyncpg
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/market")
+WEB_ORIGINS = os.getenv("WEB_ORIGINS", "http://localhost:3000").split(",")
+STREAM_INTERVAL = 5  # seconds
+MAX_RANGE = dt.timedelta(days=90)
+
+# History reads the 15-minute rollups, so buckets are whole multiples of 15 minutes.
+BUCKETS = {
+    "15 minutes": dt.timedelta(minutes=15),
+    "1 hour": dt.timedelta(hours=1),
+    "1 day": dt.timedelta(days=1),
+}
 
 
-DATABASE_URL = os.getenv("DATABASE_URL") or "postgresql://postgres:postgres@database:5432/market"
-
-app = FastAPI(title="Market Intelligence API", version="0.1.0")
-
-
-def _parse_iso8601(value: str) -> dt.datetime:
-    """Parse an ISO8601 timestamp string.
-
-    Python's ``datetime.fromisoformat`` does not handle the "Z" suffix that many
-    APIs use to denote UTC.  This helper accepts such values by translating the
-    suffix to ``+00:00`` before parsing.
-    """
-    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-@app.on_event("startup")
-async def startup_event():
-    # Create a connection pool to the database
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     app.state.pool = await asyncpg.create_pool(dsn=DATABASE_URL)
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    # Close the connection pool on shutdown
+    yield
     await app.state.pool.close()
 
 
-@app.get("/api/v1/companies", response_model=List[Dict[str, Any]])
-async def list_companies():
-    """Return all companies tracked by the system."""
-    async with app.state.pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, ticker, name, exchange FROM company ORDER BY ticker")
-        return [dict(row) for row in rows]
+app = FastAPI(title="marketwatch API", version="0.2.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=WEB_ORIGINS, allow_methods=["GET"])
 
 
-@app.get("/api/v1/company/{ticker}/history", response_model=List[Dict[str, Any]])
-async def company_history(ticker: str, start: Optional[str] = None, end: Optional[str] = None, bucket: str = "15 minutes"):
-    """
-    Return historical aggregated price and sentiment for a given ticker.
-
-    Parameters:
-      - ticker: stock symbol
-      - start: ISO8601 start timestamp (defaults to 7 days ago)
-      - end: ISO8601 end timestamp (defaults to now)
-      - bucket: time bucket for aggregation, e.g. '15 minutes', '1 hour'
-    """
-    # Parse dates
+def parse_iso8601(value: str, field: str) -> dt.datetime:
+    """Parse a timestamp into an aware datetime. No offset means UTC."""
     try:
-        end_dt = _parse_iso8601(end) if end else dt.datetime.utcnow()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid end date format")
-    try:
-        start_dt = _parse_iso8601(start) if start else end_dt - dt.timedelta(days=7)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid start date format")
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, f"{field} is not an ISO 8601 timestamp")
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def resolve_range(start: Optional[str], end: Optional[str]):
+    end_dt = parse_iso8601(end, "end") if end else dt.datetime.now(dt.timezone.utc)
+    start_dt = parse_iso8601(start, "start") if start else end_dt - dt.timedelta(days=1)
     if start_dt >= end_dt:
-        raise HTTPException(status_code=400, detail="start must be before end")
-    # Acquire connection
+        raise HTTPException(400, "start must be before end")
+    if end_dt - start_dt > MAX_RANGE:
+        raise HTTPException(400, f"range is limited to {MAX_RANGE.days} days")
+    return start_dt, end_dt
+
+
+def to_json(row: asyncpg.Record) -> Dict[str, Any]:
+    return {k: v.isoformat() if isinstance(v, dt.datetime) else v for k, v in row.items()}
+
+
+async def company_id(conn, ticker: str) -> int:
+    cid = await conn.fetchval("SELECT id FROM company WHERE ticker = $1", ticker.upper())
+    if cid is None:
+        raise HTTPException(404, f"{ticker.upper()} is not tracked")
+    return cid
+
+
+SNAPSHOT_SQL = """
+SELECT c.ticker, c.name, p.time, p.close AS price, p.source,
+       prev.close AS price_24h_ago, s.avg_sentiment, COALESCE(s.article_count, 0) AS article_count
+FROM company c
+LEFT JOIN LATERAL (
+  SELECT time, close, source FROM price_bar WHERE company_id = c.id ORDER BY time DESC LIMIT 1
+) p ON TRUE
+LEFT JOIN LATERAL (
+  SELECT close FROM price_bar
+  WHERE company_id = c.id AND source = p.source AND time <= p.time - INTERVAL '24 hours'
+  ORDER BY time DESC LIMIT 1
+) prev ON TRUE
+LEFT JOIN LATERAL (
+  SELECT avg(s_score::float8) AS avg_sentiment, count(*) AS article_count FROM news_sentiment
+  WHERE company_id = c.id AND time > now() - INTERVAL '24 hours'
+) s ON TRUE
+ORDER BY c.ticker
+"""
+
+HISTORY_SQL = """
+WITH price AS (
+  SELECT time_bucket($1::interval, bucket) AS time,
+         first(open, bucket) AS open, max(high) AS high, min(low) AS low,
+         last(close, bucket) AS close, sum(volume)::bigint AS volume,
+         bool_or(simulated) AS simulated
+  FROM ca_price_15m WHERE company_id = $2 AND bucket >= $3 AND bucket < $4 GROUP BY 1
+), news AS (
+  SELECT time_bucket($1::interval, bucket) AS time,
+         sum(score_sum) / sum(article_count) AS avg_sentiment,
+         sum(article_count)::bigint AS article_count
+  FROM ca_sentiment_15m WHERE company_id = $2 AND bucket >= $3 AND bucket < $4 GROUP BY 1
+)
+SELECT time, open, high, low, close, volume, simulated,
+       avg_sentiment, COALESCE(article_count, 0) AS article_count
+FROM price FULL JOIN news USING (time) ORDER BY time
+"""
+
+
+@app.get("/healthz")
+async def healthz():
     async with app.state.pool.acquire() as conn:
-        # Resolve company_id
-        row = await conn.fetchrow("SELECT id FROM company WHERE ticker = $1", ticker.upper())
-        if not row:
-            raise HTTPException(status_code=404, detail=f"Ticker {ticker} not found")
-        company_id = row["id"]
-        # Query aggregated price and sentiment, joining on bucket time
-        query = f"""
-        WITH times AS (
-          SELECT time_bucket($1, time) AS bucket,
-                 AVG(s_score) AS avg_sentiment,
-                 COUNT(*) AS article_count
-          FROM news_sentiment
-          WHERE company_id = $2 AND time >= $3 AND time < $4
-          GROUP BY bucket
+        await conn.fetchval("SELECT 1")
+    return {"ok": True}
+
+
+@app.get("/api/v1/companies")
+async def list_companies() -> List[Dict[str, Any]]:
+    """Every tracked company with its latest price and the last 24 hours of sentiment."""
+    async with app.state.pool.acquire() as conn:
+        return [to_json(r) for r in await conn.fetch(SNAPSHOT_SQL)]
+
+
+@app.get("/api/v1/company/{ticker}/history")
+async def company_history(
+    ticker: str,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    bucket: Literal["15 minutes", "1 hour", "1 day"] = "15 minutes",
+) -> List[Dict[str, Any]]:
+    """Bars and sentiment per bucket, for the last 24 hours by default.
+
+    avg_sentiment is null when no article landed in a bucket: no news is not neutral news.
+    """
+    start_dt, end_dt = resolve_range(start, end)
+    async with app.state.pool.acquire() as conn:
+        cid = await company_id(conn, ticker)
+        rows = await conn.fetch(HISTORY_SQL, BUCKETS[bucket], cid, start_dt, end_dt)
+    return [to_json(r) for r in rows]
+
+
+@app.get("/api/v1/company/{ticker}/news")
+async def company_news(ticker: str, limit: int = Query(20, ge=1, le=100)) -> List[Dict[str, Any]]:
+    """Latest scored headlines for a company."""
+    async with app.state.pool.acquire() as conn:
+        cid = await company_id(conn, ticker)
+        rows = await conn.fetch(
+            "SELECT s.time, r.title, s.url, s.source, s.s_score AS score"
+            " FROM news_sentiment s JOIN news_raw r ON r.url = s.url AND r.time = s.time"
+            " WHERE s.company_id = $1 ORDER BY s.time DESC LIMIT $2",
+            cid,
+            limit,
         )
-        , price AS (
-          SELECT time_bucket($1, time) AS bucket,
-                 FIRST(open, time) AS open,
-                 MAX(high) AS high,
-                 MIN(low) AS low,
-                 LAST(close, time) AS close,
-                 SUM(volume) AS volume
-          FROM price_bar
-          WHERE company_id = $2 AND time >= $3 AND time < $4
-          GROUP BY bucket
-        )
-        SELECT price.bucket AS time,
-               price.open, price.high, price.low, price.close, price.volume,
-               COALESCE(times.avg_sentiment, 0) AS avg_sentiment,
-               COALESCE(times.article_count, 0) AS article_count
-        FROM price
-        LEFT JOIN times ON price.bucket = times.bucket
-        ORDER BY price.bucket;
-        """
-        rows = await conn.fetch(query, bucket, company_id, start_dt, end_dt)
-        # Convert datetime to ISO format
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["time"] = d["time"].isoformat()
-            result.append(d)
-        return result
+    return [to_json(r) for r in rows]
 
 
 @app.get("/api/v1/stream")
-async def stream_endpoint(request: Request, ticker: Optional[str] = None):
-    """
-    Simple server‑sent events (SSE) endpoint that streams the latest price and sentiment updates.
-    Clients may optionally filter by ticker.  This implementation polls the database every 5 seconds
-    and emits the most recent bar for each ticker.
-    """
-    interval = 5  # seconds
-    async def event_generator():
-        while True:
-            # If client disconnects, stop generating events
-            if await request.is_disconnected():
-                break
-            payload = []
-            async with app.state.pool.acquire() as conn:
-                if ticker:
-                    tickers = [ticker.upper()]
-                else:
-                    rows = await conn.fetch("SELECT ticker FROM company")
-                    tickers = [r["ticker"] for r in rows]
-                for t in tickers:
-                    row = await conn.fetchrow(
-                        "SELECT id FROM company WHERE ticker = $1", t
-                    )
-                    if not row:
-                        continue
-                    cid = row["id"]
-                    # Get most recent price bar
-                    price_row = await conn.fetchrow(
-                        "SELECT time, open, high, low, close, volume FROM price_bar WHERE company_id = $1 ORDER BY time DESC LIMIT 1",
-                        cid,
-                    )
-                    # Get most recent sentiment
-                    sentiment_row = await conn.fetchrow(
-                        "SELECT time, s_score FROM news_sentiment WHERE company_id = $1 ORDER BY time DESC LIMIT 1",
-                        cid,
-                    )
-                    payload.append({
-                        "ticker": t,
-                        "price": dict(price_row) if price_row else None,
-                        "sentiment": dict(sentiment_row) if sentiment_row else None,
-                    })
-            # Yield event as JSON
-            yield f"data: {json.dumps(payload)}\n\n"
-            await asyncio.sleep(interval)
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+async def stream(request: Request):
+    """Server-sent events: the same snapshot as /companies, every few seconds."""
+
+    async def events():
+        while not await request.is_disconnected():
+            yield f"data: {json.dumps(await list_companies())}\n\n"
+            await asyncio.sleep(STREAM_INTERVAL)
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+    )

@@ -36,6 +36,7 @@ spec:
                 secretKeyRef:
                   name: market-secrets
                   key: NEWS_API_KEY
+                  optional: true
         - name: ingest-prices
           image: your-registry/ingest-prices:latest
           env:
@@ -49,16 +50,10 @@ spec:
                 secretKeyRef:
                   name: market-secrets
                   key: FINNHUB_API_KEY
-            - name: POLYGON_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: market-secrets
-                  key: POLYGON_API_KEY
+                  optional: true
         - name: web
           image: your-registry/market-web:latest
-          env:
-            - name: NEXT_PUBLIC_API_BASE_URL
-              value: "http://market-dashboard:8000"
+          # NEXT_PUBLIC_API_BASE_URL is baked in when the image is built; set it as a build arg.
           ports:
             - containerPort: 3000
 
