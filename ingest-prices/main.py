@@ -1,157 +1,155 @@
 #!/usr/bin/env python3
-"""
-Generate and ingest price bars into the database.
+"""Write one-minute price bars.
 
-This service simulates one‑minute OHLCV bars for a set of companies.  It is designed for local
-development; in a production deployment you would replace the dummy generator with a connector
-to a streaming price feed such as Finnhub or Polygon.  When USE_DUMMY_PRICES is set to false
-and FINNHUB_API_KEY or POLYGON_API_KEY is defined, the script will attempt to fetch the latest
-price data via REST as a fallback.  If neither key is provided, dummy data is always used.
+Two modes, and every bar records which one produced it:
+
+- no FINNHUB_API_KEY: a simulated random walk (source = 'simulated')
+- FINNHUB_API_KEY set: live quotes from Finnhub (source = 'finnhub')
+
+A live fetch that fails writes nothing for that minute. A gap in the chart is honest;
+a made-up price in a live chart is not.
 """
 
-import os
-import time
-import random
-import logging
 import datetime as dt
-from typing import Dict, List, Tuple
+import logging
+import os
+import random
+import time
+from typing import Dict, List, NamedTuple, Optional
 
 import psycopg2
 import psycopg2.extras
+import requests
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ingest-prices")
 
-
-DATABASE_URL = os.getenv("DATABASE_URL") or "postgresql://postgres:postgres@database:5432/market"
-FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
-POLYGON_API_KEY = os.getenv("POLYGON_API_KEY")
-USE_DUMMY_PRICES = os.getenv("USE_DUMMY_PRICES", "true").lower() in ("1", "true", "yes")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/market")
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "")
 POLLING_INTERVAL = int(os.getenv("PRICE_POLLING_INTERVAL_SECONDS", "60"))
+BACKFILL_HOURS = int(os.getenv("SIMULATED_BACKFILL_HOURS", "48"))
+VOLATILITY = 0.0006  # one-minute standard deviation, as a fraction of price
 
 
-def connect_db():
-    return psycopg2.connect(DATABASE_URL)
+class Bar(NamedTuple):
+    time: dt.datetime
+    company_id: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: Optional[int]
+    source: str
 
 
-def get_tickers(conn) -> List[str]:
-    """Fetch all ticker symbols from the company table.  If none exist, return a default set."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT ticker FROM company")
-        rows = cur.fetchall()
-        tickers = [row[0] for row in rows]
-    if not tickers:
-        tickers = ["AAPL", "GOOG", "MSFT", "AMZN", "TSLA", "NFLX"]
-    return tickers
+def minute(now: dt.datetime) -> dt.datetime:
+    return now.replace(second=0, microsecond=0)
 
 
-def init_price_state(tickers: List[str]) -> Dict[str, float]:
-    """Initialise a base price for each ticker."""
-    state: Dict[str, float] = {}
-    for t in tickers:
-        # Start around 100–500 dollars
-        state[t] = random.uniform(100.0, 500.0)
-    return state
+def simulate_bar(when: dt.datetime, company_id: int, prev_close: float, rng=random) -> Bar:
+    close = max(0.01, prev_close * (1 + rng.gauss(0, VOLATILITY)))
+    wick = prev_close * VOLATILITY / 2
+    high = max(prev_close, close) + abs(rng.gauss(0, wick))
+    low = max(0.01, min(prev_close, close) - abs(rng.gauss(0, wick)))
+    return Bar(when, company_id, prev_close, high, low, close, rng.randint(1000, 10000), "simulated")
 
 
-def generate_bar(prev_close: float) -> Tuple[float, float, float, float, int]:
-    """Generate a random OHLCV bar based on previous close price."""
-    # Simulate drift
-    change = random.gauss(0, 0.5)
-    open_price = prev_close
-    close_price = max(0.01, open_price + change)
-    # High and low within the range of open and close plus some volatility
-    high_price = max(open_price, close_price) + abs(random.gauss(0, 0.2))
-    low_price = min(open_price, close_price) - abs(random.gauss(0, 0.2))
-    volume = random.randint(1000, 10000)
-    return open_price, high_price, low_price, close_price, volume
+def quote_bar(when: dt.datetime, company_id: int, price: float, prev_close: Optional[float]) -> Bar:
+    """A bar from a single quote. Only the last price is known, so volume stays empty."""
+    start = prev_close if prev_close is not None else price
+    return Bar(when, company_id, start, max(start, price), min(start, price), price, None, "finnhub")
 
 
-def save_price_bars(conn, rows: List[Tuple]):
-    """Batch insert price bars into the database."""
-    if not rows:
-        return
-    with conn.cursor() as cur:
-        psycopg2.extras.execute_batch(
-            cur,
-            "INSERT INTO price_bar (time, company_id, open, high, low, close, volume) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-            rows,
-            page_size=100,
+def fetch_quote(ticker: str) -> Optional[float]:
+    try:
+        resp = requests.get(
+            "https://finnhub.io/api/v1/quote",
+            params={"symbol": ticker},
+            headers={"X-Finnhub-Token": FINNHUB_API_KEY},  # a header, so errors never log the key
+            timeout=10,
         )
-        conn.commit()
-    logger.info(f"Inserted {len(rows)} price bars")
+        resp.raise_for_status()
+        price = float(resp.json().get("c") or 0)
+    except (requests.RequestException, ValueError) as e:
+        logger.warning("quote for %s failed: %s", ticker, e)
+        return None
+    return price if price > 0 else None
 
 
-def get_company_id(conn, ticker: str) -> int:
+def get_companies(conn) -> Dict[int, str]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, ticker FROM company ORDER BY id")
+        return dict(cur.fetchall())
+
+
+def last_closes(conn, source: str) -> Dict[int, float]:
+    """Latest close per company from this source; live and simulated never chain together."""
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO company (ticker) VALUES (%s) ON CONFLICT (ticker) DO NOTHING RETURNING id",
-            (ticker,),
+            "SELECT DISTINCT ON (company_id) company_id, close FROM price_bar"
+            " WHERE source = %s ORDER BY company_id, time DESC",
+            (source,),
         )
-        row = cur.fetchone()
-        if row:
-            return row[0]
-        cur.execute("SELECT id FROM company WHERE ticker = %s", (ticker,))
-        row2 = cur.fetchone()
-        if not row2:
-            raise RuntimeError(f"Unable to find or insert company {ticker}")
-        return row2[0]
+        return dict(cur.fetchall())
 
 
-def fetch_real_price(ticker: str) -> float:
-    """Fetch the latest price for a ticker from Finnhub or Polygon via REST.  Returns None on failure."""
-    import requests
-    # Prefer Polygon if API key is provided because it includes after‑hours trading
-    if POLYGON_API_KEY:
-        url = f"https://api.polygon.io/v1/last/stocks/{ticker}"
-        params = {"apiKey": POLYGON_API_KEY}
-        try:
-            resp = requests.get(url, params=params, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            return float(data.get("last", {}).get("price", 0.0))
-        except Exception as e:
-            logger.warning(f"Polygon price fetch for {ticker} failed: {e}")
-    if FINNHUB_API_KEY:
-        url = f"https://finnhub.io/api/v1/quote"
-        params = {"symbol": ticker, "token": FINNHUB_API_KEY}
-        try:
-            resp = requests.get(url, params=params, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            return float(data.get("c", 0.0))
-        except Exception as e:
-            logger.warning(f"Finnhub price fetch for {ticker} failed: {e}")
-    return None
+def save_bars(conn, bars: List[Bar]) -> None:
+    """Upsert, so restarting inside the same minute is safe."""
+    with conn.cursor() as cur:
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO price_bar (time, company_id, open, high, low, close, volume, source)"
+            " VALUES %s ON CONFLICT (time, company_id) DO UPDATE SET"
+            " open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,"
+            " close = EXCLUDED.close, volume = EXCLUDED.volume, source = EXCLUDED.source",
+            bars,
+            page_size=1000,
+        )
+    conn.commit()
+    logger.info("saved %d bars", len(bars))
+
+
+def backfill(company_ids: List[int], now: dt.datetime, hours: int, rng=random) -> List[Bar]:
+    """Simulated history, so the chart has something to show on first start."""
+    bars = []
+    for cid in company_ids:
+        close = rng.uniform(100.0, 500.0)
+        for i in range(hours * 60, 0, -1):
+            bar = simulate_bar(now - dt.timedelta(minutes=i), cid, close, rng)
+            close = bar.close
+            bars.append(bar)
+    return bars
+
+
+def tick(conn, now: dt.datetime) -> None:
+    companies = get_companies(conn)
+    live = bool(FINNHUB_API_KEY)
+    closes = last_closes(conn, "finnhub" if live else "simulated")
+    bars = []
+    if not live:
+        missing = [cid for cid in companies if cid not in closes]
+        if missing:
+            history = backfill(missing, now, BACKFILL_HOURS)
+            save_bars(conn, history)
+            closes.update({b.company_id: b.close for b in history})
+    for cid, ticker in companies.items():
+        if live:
+            price = fetch_quote(ticker)
+            if price is not None:
+                bars.append(quote_bar(now, cid, price, closes.get(cid)))
+        else:
+            bars.append(simulate_bar(now, cid, closes.get(cid, 100.0)))
+    if bars:
+        save_bars(conn, bars)
 
 
 def main():
-    logger.info("Starting price ingestion service")
-    conn = connect_db()
-    tickers = get_tickers(conn)
-    price_state = init_price_state(tickers)
+    logger.info("starting, prices are %s", "live from Finnhub" if FINNHUB_API_KEY else "SIMULATED")
+    conn = psycopg2.connect(DATABASE_URL)
     try:
         while True:
-            # Refresh tickers from DB periodically
-            tickers = get_tickers(conn)
-            now = dt.datetime.utcnow().replace(second=0, microsecond=0)
-            rows = []
-            for tkr in tickers:
-                company_id = get_company_id(conn, tkr)
-                if not USE_DUMMY_PRICES:
-                    # Try to fetch real price via API; fallback to dummy generation on failure
-                    price = fetch_real_price(tkr)
-                    if price is not None and price > 0:
-                        price_state[tkr] = price
-                # Generate a new bar using the current price state
-                open_price, high_price, low_price, close_price, volume = generate_bar(price_state[tkr])
-                # Update state for next period
-                price_state[tkr] = close_price
-                rows.append((now, company_id, open_price, high_price, low_price, close_price, volume))
-            save_price_bars(conn, rows)
+            tick(conn, minute(dt.datetime.now(dt.timezone.utc)))
             time.sleep(POLLING_INTERVAL)
-    except KeyboardInterrupt:
-        logger.info("Price ingestion service terminated by user")
     finally:
         conn.close()
 

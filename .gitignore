@@ -1,0 +1,14 @@
+# Secrets: never commit
+.env
+\ .env
+.env.*
+!.env.example
+
+
+.DS_Store
+__pycache__/
+node_modules/
+.next/
+.venv/
+.pytest_cache/
+.ruff_cache/

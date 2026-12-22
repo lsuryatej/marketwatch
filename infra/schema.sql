@@ -1,9 +1,10 @@
--- TimescaleDB schema for the Market Intelligence & Sentiment Analysis Dashboard
+-- TimescaleDB schema for marketwatch.
+--
+-- Hypertable rule that shapes everything below: TimescaleDB partitions by time, so
+-- every primary key and unique constraint on a hypertable has to include `time`.
 
--- Enable the TimescaleDB extension.  On first start the container will create the extension automatically.
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 
--- Companies master table.  Each company maps a ticker to a human readable name and exchange.
 CREATE TABLE IF NOT EXISTS company (
   id SERIAL PRIMARY KEY,
   ticker TEXT UNIQUE NOT NULL,
@@ -11,61 +12,73 @@ CREATE TABLE IF NOT EXISTS company (
   exchange TEXT
 );
 
--- One‑minute price bars for each company.  Use a hypertable so that inserts and queries scale.
+-- The tracked universe. News is only matched against these symbols, so ordinary
+-- capitalised words such as CEO or US can never become "companies".
+INSERT INTO company (ticker, name, exchange) VALUES
+  ('AAPL', 'Apple',     'NASDAQ'),
+  ('AMZN', 'Amazon',    'NASDAQ'),
+  ('GOOG', 'Alphabet',  'NASDAQ'),
+  ('MSFT', 'Microsoft', 'NASDAQ'),
+  ('NFLX', 'Netflix',   'NASDAQ'),
+  ('TSLA', 'Tesla',     'NASDAQ')
+ON CONFLICT (ticker) DO NOTHING;
+
+-- One bar per company per minute. `source` says whether it is simulated.
 CREATE TABLE IF NOT EXISTS price_bar (
   time TIMESTAMPTZ NOT NULL,
   company_id INT NOT NULL REFERENCES company(id),
-  open NUMERIC,
-  high NUMERIC,
-  low NUMERIC,
-  close NUMERIC,
+  open DOUBLE PRECISION NOT NULL,
+  high DOUBLE PRECISION NOT NULL,
+  low DOUBLE PRECISION NOT NULL,
+  close DOUBLE PRECISION NOT NULL,
   volume BIGINT,
+  source TEXT NOT NULL,
   PRIMARY KEY (time, company_id)
 );
--- Convert to hypertable
-SELECT create_hypertable('price_bar','time', if_not_exists => TRUE);
+SELECT create_hypertable('price_bar', 'time', if_not_exists => TRUE);
 
--- Raw news articles as ingested from external APIs.  Includes the list of tickers extracted from the headline/description.
+-- An article keeps its publish time forever, so (url, time) still deduplicates it
+-- when the same story comes back on the next poll.
 CREATE TABLE IF NOT EXISTS news_raw (
-  id BIGSERIAL PRIMARY KEY,
   time TIMESTAMPTZ NOT NULL,
-  source TEXT,
-  url TEXT UNIQUE,
+  source TEXT NOT NULL,
+  url TEXT NOT NULL,
   title TEXT,
   description TEXT,
-  tickers TEXT[]
+  tickers TEXT[],
+  PRIMARY KEY (url, time)
 );
-SELECT create_hypertable('news_raw','time', if_not_exists => TRUE);
+SELECT create_hypertable('news_raw', 'time', if_not_exists => TRUE);
 
--- Sentiment scores derived from news articles.  Each record is tied to a company and contains the probability of positive, neutral and negative sentiment.
+-- One row per article per company it mentions. s_score = s_pos - s_neg, in [-1, 1].
 CREATE TABLE IF NOT EXISTS news_sentiment (
-  id BIGSERIAL PRIMARY KEY,
   time TIMESTAMPTZ NOT NULL,
   company_id INT NOT NULL REFERENCES company(id),
-  source TEXT,
-  s_score REAL,
-  s_pos REAL,
-  s_neu REAL,
-  s_neg REAL,
-  url TEXT,
-  UNIQUE (time, company_id, url)
+  source TEXT NOT NULL,
+  s_score REAL NOT NULL,
+  s_pos REAL NOT NULL,
+  s_neu REAL NOT NULL,
+  s_neg REAL NOT NULL,
+  url TEXT NOT NULL,
+  PRIMARY KEY (company_id, url, time)
 );
-SELECT create_hypertable('news_sentiment','time', if_not_exists => TRUE);
+SELECT create_hypertable('news_sentiment', 'time', if_not_exists => TRUE);
 
--- Continuous aggregate: 15‑minute sentiment summary per company
+-- 15-minute rollups, maintained incrementally by TimescaleDB. materialized_only is
+-- off, so a query also sees rows newer than the last refresh.
 CREATE MATERIALIZED VIEW IF NOT EXISTS ca_sentiment_15m
-WITH (timescaledb.continuous) AS
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
   time_bucket('15 minutes', time) AS bucket,
   company_id,
-  AVG(s_score) AS avg_sentiment,
-  COUNT(*) AS article_count
+  sum(s_score::float8) AS score_sum,   -- a sum re-aggregates correctly; an average does not
+  count(*) AS article_count
 FROM news_sentiment
-GROUP BY bucket, company_id;
+GROUP BY bucket, company_id
+WITH NO DATA;
 
--- Continuous aggregate: 15‑minute price summary per company
 CREATE MATERIALIZED VIEW IF NOT EXISTS ca_price_15m
-WITH (timescaledb.continuous) AS
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
   time_bucket('15 minutes', time) AS bucket,
   company_id,
@@ -73,19 +86,15 @@ SELECT
   max(high) AS high,
   min(low) AS low,
   last(close, time) AS close,
-  sum(volume) AS volume
+  sum(volume)::bigint AS volume,
+  bool_or(source = 'simulated') AS simulated
 FROM price_bar
-GROUP BY bucket, company_id;
+GROUP BY bucket, company_id
+WITH NO DATA;
 
--- Configure continuous aggregate refresh policies.  These settings refresh new buckets every minute and
--- drop old data after 30 days.  Adjust retention periods to fit your needs.
 SELECT add_continuous_aggregate_policy('ca_sentiment_15m',
-  start_offset => INTERVAL '7 days',
-  end_offset   => INTERVAL '0 seconds',
-  schedule_interval => INTERVAL '1 minute'
-);
+  start_offset => INTERVAL '7 days', end_offset => INTERVAL '15 minutes',
+  schedule_interval => INTERVAL '1 minute', if_not_exists => TRUE);
 SELECT add_continuous_aggregate_policy('ca_price_15m',
-  start_offset => INTERVAL '7 days',
-  end_offset   => INTERVAL '0 seconds',
-  schedule_interval => INTERVAL '1 minute'
-);
+  start_offset => INTERVAL '7 days', end_offset => INTERVAL '15 minutes',
+  schedule_interval => INTERVAL '1 minute', if_not_exists => TRUE);
